@@ -7,6 +7,8 @@ tags: ["kv-cache", "sparse-attention", "kv-cache-eviction", "mlstm", "reasoning"
 draft: false
 ---
 
+![Retro pixel-art illustration of a K-pop survival show stage called KV-pop. Five token trainees stand on glowing podiums numbered 1 to 5 and labelled KEPT beneath a neon KV-pop sign and crown, while four evicted trainees walk offstage through an EVICTED doorway on the right. On the left, an ATTENTION SCORES scoreboard lists the top-k kept tokens (<bos>, Thus, =, the, data) and the evicted tokens (42, of, an, 17, <pad>). Five judges sit in the foreground holding glowing diamond lightsticks.](images/kvpop-8bit.png)
+
 ## TL;DR
 
 - Reasoning models often write answers that are thousands of tokens long, which leads to a very large KV cache. In our paper [KVpop](https://arxiv.org/abs/2607.05061), which was accepted to ICLR 2027, we propose a method that keeps the cache at a fixed size. Every attention head keeps a few sink tokens, a window of recent tokens, and a learned selection of older ones.
