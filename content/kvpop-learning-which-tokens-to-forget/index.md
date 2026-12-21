@@ -9,16 +9,18 @@ draft: false
 
 ## TL;DR
 
-- Reasoning models write answers that are thousands of tokens long, and the KV cache grows with every one of them. [KVpop](https://arxiv.org/abs/2607.05061), our paper at the ICLR 2027 main conference, holds the cache at a fixed size: every key-value head keeps a few sink tokens, a window of recent tokens, and a learned selection of older ones.
-- Small scorers, one per key-value head, decide which older tokens stay. We train them on a direct question: will this token still get attention after it leaves the recent window? The answer comes from the model's own attention weights, computed with one extra kernel call that never builds the full matrix.
-- The scorer can be a two-layer MLP. It can also be a small recurrent memory (an mLSTM) that waits until a token is about to leave the window, so it judges the token with context that arrived later.
-- With a cache of 4,096 or 2,048 entries per head, a quarter or an eighth of a 16K-token answer, KVpop keeps the full accuracy of Qwen3-8B on AIME and HMMT, and 94% to 100% of Qwen3-4B's. With a fixed cache, decoding speed and memory stay constant up to 128K tokens.
+- Reasoning models often write answers that are thousands of tokens long, which leads to a very large KV cache. In our paper [KVpop](https://arxiv.org/abs/2607.05061), which was accepted to ICLR 2027, we propose a method that keeps the cache at a fixed size. Every attention head keeps a few sink tokens, a window of recent tokens, and a learned selection of older ones.
+- The learned selection is made by a small scorer (in each attention head) that decides which older tokens stay in the cache. These scorers are trained to predict how much attention a particular token will receive in the future. For this, we focus on the "tail" of the attention mass and exclude a short recency window during which the attention received is generally very high. The training targets come directly from the model itself. We simply perform one full attention pass to compute the accumulated attention a token receives in the future. This future attention mass can be computed in a smart way using existing efficient attention kernels.
+- For the scorer architecture, we test a simple two-layer MLP as well as a small recurrent memory (an [mLSTM](https://arxiv.org/abs/2405.04517)). The mLSTM waits until a token is about to leave the window before scoring it, so it can also take into account the context that arrived after the token.
+- With a cache budget of 4,096 or 2,048 entries per head (a quarter or an eighth of a 16K-token answer), KVpop keeps the full accuracy of Qwen3-8B on AIME and HMMT and retains 94% to 100% of Qwen3-4B's accuracy. Because the cache size is fixed, both decoding speed and memory usage stay constant up to 128K tokens.
 
 ## Why the KV cache needs a budget
 
-A transformer keeps the key and the value of every past token, in every attention layer. For Qwen3-8B that is 144 KiB per token, so one 16K-token reasoning trace holds about 2.2 GiB of cache, and each new token reads all of it. Serve a few such requests at once and the cache, not the model, fills the GPU and decides how fast you can decode.
+A transformer stores the key and value of every past token in every attention layer. For Qwen3-8B that comes out to 144 KiB per token, so a single 16K-token reasoning trace already takes up about 2.2 GiB of cache, and every new token has to read all of it. Once you serve a few requests like this at the same time, the KV cache quickly becomes the main bottleneck for both GPU memory and decoding speed, rather than the model itself. Sparse attention methods usually try to solve this in one of two ways. 
 
-Sparse attention cuts this cost in one of two ways. **Selection** methods, such as [Quest](https://arxiv.org/abs/2406.10774), [Native Sparse Attention](https://arxiv.org/abs/2502.11089) or the sparse attention of [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556), keep the full cache and let each new token read only the most relevant part of it. That saves reading, but not storing: memory still grows with every token. **Eviction** methods, such as [StreamingLLM](https://arxiv.org/abs/2309.17453), [H2O](https://arxiv.org/abs/2306.14048), [TOVA](https://arxiv.org/abs/2401.06104) or [DMS](https://arxiv.org/abs/2506.05345), drop tokens for good. Some keep a fixed fraction of the tokens, so the cache still grows, only more slowly. Others, like StreamingLLM and KVpop, keep a fixed number, so it stops growing altogether.
+**Selection** methods, such as [Quest](https://arxiv.org/abs/2406.10774), [Native Sparse Attention](https://arxiv.org/abs/2502.11089), or the sparse attention in [DeepSeek-V3.2](https://arxiv.org/abs/2512.02556), still keep the entire cache in memory and only read the most relevant parts for each new token. This speeds up attention, but it doesn't solve the memory problem because the cache still grows with every token.
+
+**Eviction** methods, such as [StreamingLLM](https://arxiv.org/abs/2309.17453), [H2O](https://arxiv.org/abs/2306.14048), [TOVA](https://arxiv.org/abs/2401.06104), or [DMS](https://arxiv.org/abs/2506.05345), permanently remove tokens from the cache. Some of them keep a fixed fraction of all tokens, which slows down memory growth without stopping it. Others, like StreamingLLM and KVpop, cap the cache at a fixed number of entries so memory stops growing altogether.
 
 <div class="slop-figure" data-slop-grade="clean">
 
@@ -38,45 +40,45 @@ Sparse attention cuts this cost in one of two ways. **Selection** methods, such 
 
 </div>
 
-The catch with eviction is that a dropped token cannot come back. The decision has to anticipate what later tokens will need, and in a long derivation that is hard: an intermediate result may matter for two lines and never again, while the question itself, or a variable defined early, matters until the end. Heuristics such as H2O and TOVA rank tokens by the attention they have received so far, which reflects the past rather than the future. Learned methods train a policy instead: DMS learns eviction gates while it fine-tunes the model, and [KVzap](https://arxiv.org/abs/2601.07891) trains a small network to predict scores from the model's hidden states.
+The tricky part about eviction is that once a token is dropped, you cannot get it back. You have to decide early on what later steps will still need, which is hard during a long math derivation. An intermediate calculation might only matter for the next couple of lines, while the original problem statement or a variable defined at the start stays relevant until the very end. Heuristic methods like H2O and TOVA rank tokens by the attention they have received so far, which tells you about the past rather than the future. Learned methods instead train an eviction policy directly. For example, DMS learns eviction gates while fine-tuning the model, and [KVzap](https://arxiv.org/abs/2601.07891) trains a small network to predict token scores from the model's hidden states.
 
-KVpop also learns its policy, but trains it on the question eviction has to answer: will later tokens still attend to a token after it leaves the recent window? And instead of fitting every score, it trains only the one comparison that decides whether a token stays.
+KVpop also learns an eviction policy, but we train it to directly predict how much attention a token will still receive after it leaves the recent window. And instead of trying to predict the exact score for every token, we focus the training loss on the single boundary comparison that actually decides whether a token stays in the cache or gets dropped.
 
 ## A fixed cache per head
 
-Every key-value head in KVpop gets the same budget. It always keeps the first few tokens of the sequence, the attention sinks that StreamingLLM showed models rely on, and a window of the most recent tokens. The rest of the budget, k entries, is a long-range cache for older tokens, filled by a learned score. In our models that is 4 sinks, a 256-token window and a total of 4,096 or 2,048 entries per head.
+In KVpop, every attention head gets the same fixed cache budget. Each head always keeps the first few tokens of the sequence (the attention sinks that StreamingLLM showed models rely on) along with a sliding window of the most recent tokens. The remaining k slots are used as a long-range cache for older tokens, managed by our learned scorer. In our experiments, we use 4 sink tokens, a 256-token recent window, and a total budget of 4,096 or 2,048 entries per head.
 
 <div class="slop-figure" data-slop-grade="clean">
 
-![Animation of the cache of one key-value head. On the left two dark sink tokens, then a long-range cache of seven teal entries, then a recent window of five light teal entries; every entry except the sinks has a bar above it showing its score. A new token arrives on the right and gets its score bar immediately. The window moves one step, and its oldest token, now amber, becomes a candidate next to the long-range cache. The weakest long-range entry is outlined in red, with a dashed line at the height of its bar. If the candidate's bar is higher, the weakest entry is evicted and the candidate joins the long-range cache; otherwise the candidate is dropped. All bars shrink a little with every step.](images/fig_kvpop_cache.svg)
+![Animation of the cache of one attention head. On the left two dark sink tokens, then a long-range cache of seven teal entries, then a recent window of five light teal entries; every entry except the sinks has a bar above it showing its score. A new token arrives on the right and gets its score bar immediately. The window moves one step, and its oldest token, now amber, becomes a candidate next to the long-range cache. The weakest long-range entry is outlined in red, with a dashed line at the height of its bar. If the candidate's bar is higher, the weakest entry is evicted and the candidate joins the long-range cache; otherwise the candidate is dropped. All bars shrink a little with every step.](images/fig_kvpop_cache.svg)
 
 </div>
 
 <div class="slop-figure" data-slop-grade="medium">
 
-![Animation of the cache of one key-value head. On the left two dark sink tokens, then a long-range cache of seven teal entries, then a recent window of five light teal entries; every entry except the sinks has a bar above it showing its score. A new token arrives on the right and gets its score bar immediately. The window moves one step, and its oldest token, now amber, becomes a candidate next to the long-range cache. The weakest long-range entry is outlined in red, with a dashed line at the height of its bar. If the candidate's bar is higher, the weakest entry is evicted and the candidate joins the long-range cache; otherwise the candidate is dropped. All bars shrink a little with every step.](images/fig_kvpop_cache-slop-medium.svg)
+![Animation of the cache of one attention head. On the left two dark sink tokens, then a long-range cache of seven teal entries, then a recent window of five light teal entries; every entry except the sinks has a bar above it showing its score. A new token arrives on the right and gets its score bar immediately. The window moves one step, and its oldest token, now amber, becomes a candidate next to the long-range cache. The weakest long-range entry is outlined in red, with a dashed line at the height of its bar. If the candidate's bar is higher, the weakest entry is evicted and the candidate joins the long-range cache; otherwise the candidate is dropped. All bars shrink a little with every step.](images/fig_kvpop_cache-slop-medium.svg)
 
 </div>
 
 <div class="slop-figure" data-slop-grade="max">
 
-![Animation of the cache of one key-value head. On the left two dark sink tokens, then a long-range cache of seven teal entries, then a recent window of five light teal entries; every entry except the sinks has a bar above it showing its score. A new token arrives on the right and gets its score bar immediately. The window moves one step, and its oldest token, now amber, becomes a candidate next to the long-range cache. The weakest long-range entry is outlined in red, with a dashed line at the height of its bar. If the candidate's bar is higher, the weakest entry is evicted and the candidate joins the long-range cache; otherwise the candidate is dropped. All bars shrink a little with every step.](images/fig_kvpop_cache-slop-max.svg)
+![Animation of the cache of one attention head. On the left two dark sink tokens, then a long-range cache of seven teal entries, then a recent window of five light teal entries; every entry except the sinks has a bar above it showing its score. A new token arrives on the right and gets its score bar immediately. The window moves one step, and its oldest token, now amber, becomes a candidate next to the long-range cache. The weakest long-range entry is outlined in red, with a dashed line at the height of its bar. If the candidate's bar is higher, the weakest entry is evicted and the candidate joins the long-range cache; otherwise the candidate is dropped. All bars shrink a little with every step.](images/fig_kvpop_cache-slop-max.svg)
 
 </div>
 
-At each step, one token leaves the recent window and becomes a candidate. If its score beats the weakest entry of the long-range cache, the weakest entry is evicted and the candidate takes its place. Otherwise the candidate itself is dropped. Scores also decay by a small fixed amount at each step, so an entry that was important a long time ago eventually makes room for newer ones.
+At each generation step, one token leaves the recent window and becomes a candidate for the long-range cache. If its score is higher than the lowest-scoring entry currently in that cache, we evict the weakest entry and put the candidate in its place. Otherwise, the candidate is dropped. All scores also decay by a small constant amount at every step so that tokens which were only important a long time ago eventually make room for newer ones.
 
-Because every head has the same fixed budget, memory per sequence is known in advance and stays constant however long the answer gets. The equal shapes also keep the decoding kernels simple.
+Since every head shares the same fixed budget, we know the memory usage per sequence ahead of time and it stays constant no matter how long the answer becomes. Having uniform shapes across heads also keeps the decoding kernels much simpler.
 
 ### A stateless scorer
 
-The simplest scorer is a two-layer MLP per key-value head. It reads a token's key and value as soon as the token enters the cache and outputs one number. It is cheap, it scores a whole sequence in parallel during training, and its inputs are detached from the model, so the scorer's loss never reaches the model's weights.
+The simplest option for the scorer would be a linear projection that takes a token's hidden state as input and outputs a scalar. We extend this slightly to a two-layer MLP in each attention head, which takes a token's key and value as soon as it enters the cache and outputs its score. This is cheap to run and easy to parallelize across an entire sequence during training. We also detach the inputs to the scorer so gradients from the scorer loss never flow back into the base model's weights.
 
-Its limitation is that it judges each token on its own, at the moment the token arrives. Whether an intermediate result will be needed often depends on what comes after it, and an MLP cannot see that.
+The main drawback of an MLP is that it has to judge each token on its own right when it is generated. Whether an intermediate step will still matter later often depends on what the model writes next, which a stateless scorer cannot see.
 
 ### A scorer with memory
 
-A token inside the recent window cannot be evicted anyway, so we do not need its score until the moment it leaves. A scorer can wait 255 more tokens before judging it. To use that extra context, we give each key-value head a small recurrent memory: an [mLSTM](https://arxiv.org/abs/2405.04517) with a matrix state.
+Because tokens inside the recent window are never evicted anyway, we don't actually need a token's score until it is about to leave the window. That gives the scorer 255 extra tokens of lookahead before it has to make a decision. To take advantage of that later context, we give each attention head a small recurrent memory using an [mLSTM](https://arxiv.org/abs/2405.04517) with a matrix state.
 
 <div class="slop-figure" data-slop-grade="clean">
 
@@ -96,23 +98,21 @@ A token inside the recent window cannot be evicted anyway, so we do not need its
 
 </div>
 
-Every new token is written into the state from its key and value. When a token reaches the end of the window, its key and value query the state, and a small output layer turns the result into its score. By then the state has absorbed all the later tokens in the window, so the score can reflect how the reasoning continued.
+Whenever a new token arrives, we write its key and value into this recurrent state. Once an older token reaches the end of the recent window, we query the state with that token's key and value and pass the result through a small output layer to get its score. By that point, the state has already seen all the tokens that came after it in the window, so the score can take the next steps of the reasoning into account.
 
-The score is computed one step before it is needed and reused afterwards, so decoding never waits for it. The state is a 128 × 128 matrix per head, small next to a cache of thousands of entries, and we shrink the cache budget of the mLSTM models to make room for it. During training, the mLSTM runs over the whole sequence in parallel with chunkwise kernels.
-
-In our experiments, the two scorers end up close. The mLSTM is slightly ahead in some settings and slightly behind in others, and none of the differences is statistically significant. Most of the gain comes from what both scorers are trained on, which we turn to next. We still like the stateful version because it shows that a recurrent scorer with delayed decisions can be trained in parallel and run with a small constant state, which leaves room for richer eviction policies.
+We compute this score one step before it is needed and reuse it afterwards, so it doesn't stall decoding. Each head keeps a 128 × 128 matrix state, which is quite small compared to a cache with thousands of entries, and we reduce the mLSTM models' cache budget slightly so total memory stays the same as for the MLP models. During training, chunkwise kernels let us run the mLSTM in parallel across the entire sequence.
 
 ## What should a score predict?
 
-A token is worth keeping if later queries will attend to it. So the target for token t is the attention it receives once it has left the window, averaged over all those queries:
+A token is only worth keeping if future queries will still attend to it. So for a given token t, we define its training target as the average attention it receives from all queries after it leaves the recent window.
 
 $$
 m_t = \frac{1}{N_t} \sum_{d \ge t + w} p_{d \to t}, \qquad r_t = \log\left(m_t + \epsilon\right)
 $$
 
-Here p is the attention probability from query position d to token t, w is the window size, N_t counts the queries in the sum, and the small constant ε keeps the log finite. The window is left out on purpose: those queries see token t anyway, so they say nothing about whether it is worth keeping afterwards. Under grouped-query attention, several query heads share one key-value head, and we take the maximum over them, so a token is kept if any of those heads needs it.
+Here p is the attention probability from query position d to token t, w is the window size, N_t is the number of queries in the sum, and ε is a small constant so the logarithm stays finite. We leave out queries inside the recent window on purpose, since attention to nearby tokens is usually high and those queries can see token t anyway. What we care about is the tail of the attention mass after the window. Under grouped-query attention, multiple query heads share a single key-value head (and therefore a single cache and scorer), so we take the maximum target across those query heads to make sure a token is kept if any of them needs it.
 
-Computing this target is the tricky part. It is a sum down one column of the attention matrix, and fused attention kernels such as FlashAttention never build that matrix. They only return per-query statistics, the output and the logsumexp of each row.
+Actually computing this target efficiently is a bit tricky. It requires summing down each column of the attention matrix, whereas fused kernels like FlashAttention never build that matrix in memory. Instead, they only give you the attention output and the logsumexp for each row.
 
 <div class="slop-figure" data-slop-grade="clean">
 
@@ -132,17 +132,80 @@ Computing this target is the tricky part. It is a sum down one column of the att
 
 </div>
 
-The fix is to swap the roles of queries and keys, which turns the column sum into a row reduction that attention kernels already compute. In this second attention call, the keys become the queries and the queries become the keys, so the dot products stay the same but the matrix is transposed. Two changes make each row's logsumexp equal to the log of the column sum: we subtract each original query's normalizer, LSE_d in the formula below, which turns the logits into log-probabilities, and we mask out every query before d = t + w.
+We can get around this by swapping the roles of queries and keys, which turns the column sum into a row reduction that standard attention kernels already know how to do. In this second attention call, the keys act as queries and the queries act as keys, keeping the same dot products while transposing the matrix. We just need two small adjustments so that each row's logsumexp matches the log of the column sum. First, we subtract each original query's normalizer (LSE_d below) to turn the raw logits into log-probabilities. Second, we mask out all queries before d = t + w.
 
 $$
 \log \sum_{d \ge t + w} p_{d \to t} = \operatorname{logsumexp}_{d \ge t + w} \left( \frac{q_d^\top k_t}{\sqrt{d_k}} - \operatorname{LSE}_d \right)
 $$
 
-With [FlexAttention](https://arxiv.org/abs/2412.05496), this is one extra kernel call per layer, with a score modification and a block mask. It only runs in training and needs memory linear in the sequence length. On Qwen3-4B at our 16K training length it takes 7.8 ms and 264 MiB per layer, about 30 times faster than an explicit computation in chunks, which needs 6.3 GiB. For the normalizers, we reuse the ones the model's sparse attention already returns during training instead of running a dense pass. In our ablation, this worked as well as dense normalizers.
+Using [FlexAttention](https://arxiv.org/abs/2412.05496), this comes down to a single extra kernel call per layer with a custom score modification and block mask. It only runs during training and uses memory linear in the sequence length. On Qwen3-4B with our 16K training sequences, it takes 7.8 ms and 264 MiB per layer, which is roughly 30 times faster than an explicit chunked computation that needs 6.3 GiB. Rather than running an extra dense pass for the normalizers, we simply reuse the ones already returned by the model's sparse attention during training. In our ablations, this worked just as well as using dense normalizers.
 
-## Train the decision, not the ranking
+Assuming we already have `lse` from the sparse attention pass (and batch size 1 for simplicity), the whole target computation takes only a few lines of PyTorch.
 
-With a target in hand, the obvious loss would be to regress every score onto it. But most of that effort goes into ordering tokens that are nowhere near being evicted. At each step, only one comparison changes what the cache holds: does the token that just left the window beat the cutoff, the weakest of the k tokens that the target ranking keeps?
+```python
+import torch
+from torch.nn.attention.flex_attention import (
+    AuxRequest,
+    create_block_mask,
+    flex_attention,
+)
+
+flex_attn = torch.compile(flex_attention)
+
+@torch.no_grad()
+def future_attention_target(q, k, lse, window_size):
+    """Compute log average future attention outside the recent window.
+
+    Args:
+        q: Query states of shape (1, n_q_heads, seq_len, head_dim).
+        k: Key states of shape (1, n_kv_heads, seq_len, head_dim).
+        lse: Rowwise logsumexp of shape (1, n_q_heads, seq_len) from the
+            sparse attention pass.
+        window_size: Number of recent tokens excluded from the target.
+    """
+    _, n_q_heads, seq_len, _ = q.shape
+    n_kv_heads = k.shape[1]
+    n_groups = n_q_heads // n_kv_heads
+
+    # In swapped coordinates, q_idx is token t and kv_idx is future query d
+    def future_mask(b, h, q_idx, kv_idx):
+        return kv_idx >= q_idx + window_size
+
+    def score_mod(score, b, h, q_idx, kv_idx):
+        return score - lse[b, h, kv_idx]
+
+    # Build the block-sparse mask (shared across heads and cacheable across steps)
+    block_mask = create_block_mask(
+        future_mask, B=None, H=None,
+        Q_LEN=seq_len, KV_LEN=seq_len, device=q.device,
+    )
+
+    # Swap Q and K so the column sum becomes a row logsumexp
+    _, aux = flex_attn(
+        query=k.repeat_interleave(n_groups, dim=1),
+        key=q,
+        value=q,  # dummy tensor, we only need the LSE
+        score_mod=score_mod,
+        block_mask=block_mask,
+        return_aux=AuxRequest(lse=True),
+    )
+
+    # Drop the last window_size tokens (no queries exist after the window)
+    future_lse = aux.lse[..., :-window_size].float()
+
+    # Subtract log(N_t) to turn the sum over future queries into a mean
+    n_future = torch.arange(
+        seq_len - window_size, 0, -1, device=q.device, dtype=torch.float32
+    )
+    target = future_lse - n_future.log()
+
+    # Take the max across query heads sharing each key-value head
+    return target.view(1, n_kv_heads, n_groups, -1).amax(dim=2)
+```
+
+## Training on the eviction decision
+
+Once we have these targets, the most straightforward approach would be to train the scorer with a regression loss on every token. The problem is that the scorer then spends most of its capacity trying to order tokens that are nowhere near being evicted. At any given step, only one comparison actually changes what stays in the cache, which is whether the token leaving the window beats the cutoff (the weakest of the k tokens kept by the target ranking).
 
 <div class="slop-figure" data-slop-grade="clean">
 
@@ -162,7 +225,7 @@ With a target in hand, the obvious loss would be to regress every score onto it.
 
 </div>
 
-The target ranking gives the label, y = +1 if the new token should be kept and y = −1 if not. The loss is a logistic loss, with a temperature τ, on the difference between the scorer's predictions for the new token and the cutoff:
+The target ranking gives us a binary label for this comparison, with y = +1 if the new token should be kept and y = −1 if it should be dropped. We then apply a logistic loss with temperature τ to the difference between the scorer's predicted scores for the new token and the cutoff.
 
 $$
 \mathcal{L} = \operatorname{softplus}\left( -y \, \frac{\hat r_{\text{new}} - \hat r_{\text{cutoff}}}{\tau} \right)
@@ -186,15 +249,21 @@ $$
 
 </div>
 
-The loss is close to zero when the scorer already puts the pair in the same order as the target, and it grows almost linearly the further the scorer is on the wrong side, by keeping a token the target would drop or dropping one the target would keep. That is one pair per step and head, so the loss costs almost nothing once the cutoffs are known. The cutoff comes from the target ranking rather than from the scorer itself, which gives a stable training signal from the first step, when the scorer's own ranking is still arbitrary. We also down-weight near-ties and balance keep and drop decisions per head.
+When the scorer already ranks the pair in the same order as the target, the loss stays close to zero. When it gets the decision wrong by keeping a token the target would drop or dropping one it would keep, the loss grows almost linearly with the margin. Because we only evaluate one pair per step and head, the loss is very cheap to compute once we have the cutoffs. We take the cutoff from the target ranking rather than from the scorer's own predictions, which gives us a stable training signal right from the start when the scorer's ranking is still essentially random. We also down-weight near-ties and balance the keep and drop decisions for each head.
 
-We retrofit [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) and [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) with KVpop on 4.2 billion tokens of math reasoning from [Nemotron-Math](https://arxiv.org/abs/2512.15489), in sequences of 16K tokens. The model learns to work with the sparse cache by distillation from its original dense version, the teacher, while the scorers learn from the boundary loss.
+### Parallel training
 
-Running this sparse model in parallel over a whole training sequence needs one more ingredient: an attention mask that reproduces step-by-step eviction at every query position at once. Because the decay lowers every score by the same amount per step, the relative order of earlier tokens never changes with the query position, and once a token falls out of the top-k, no later token can bring it back. Each query's cache is then the sinks, the window and the top-k of all earlier eligible tokens. A Triton kernel finds each query's cutoff with a running top-k over a Fenwick tree, and FlexAttention evaluates the mask on the fly. A unit test checks that this parallel mask matches online eviction token for token.
+To train a KVpop model in parallel across an entire sequence, we also need an attention mask that matches step-by-step online eviction at every query position at once. Because score decay reduces every score by the same amount at each step, the relative ordering of earlier tokens never changes as the sequence progresses. Once a token drops out of the top-k, it can never come back later. That means each query's visible cache is simply the sink tokens, the recent window, and the top-k of all earlier eligible tokens. We use a Triton kernel with a running top-k over a Fenwick tree to find the cutoff for every query, and FlexAttention then evaluates the mask on the fly. We also verify with a unit test that this parallel mask matches online eviction token for token.
+
+## Experiment setup
+
+We retrofit [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) and [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) with KVpop on 4.2 billion tokens of math reasoning data from [Nemotron-Math](https://arxiv.org/abs/2512.15489) in 16K-token sequences. The model adapts to the sparse cache through distillation from its original dense teacher, while the scorers learn from the boundary loss.
+
+We evaluate our models on AIME 2024 and 2025 as well as HMMT February and November 2025. That gives 120 problems in total, and we generate 16 answers per problem. Our two cache budgets of 4,096 and 2,048 entries per head correspond to 75% and 88% compression on a 16K-token answer.
 
 ## Results
 
-We evaluate on AIME 2024 and 2025 and on HMMT February and November 2025, 120 problems in total, with 16 answers per problem. The two budgets, 4,096 and 2,048 entries per head, correspond to 75% and 88% compression of a 16K-token answer. The chart shows accuracy relative to the teacher. Differences in the text are in percentage points of absolute accuracy.
+The chart below shows accuracy relative to the dense teacher, while any differences mentioned in the text are in percentage points of absolute accuracy.
 
 <div class="slop-figure" data-slop-grade="clean">
 
@@ -214,12 +283,16 @@ We evaluate on AIME 2024 and 2025 and on HMMT February and November 2025, 120 pr
 
 </div>
 
-- **KVpop keeps the teacher's accuracy on Qwen3-8B at both budgets.** On Qwen3-4B it keeps 100% and 94% with the mLSTM scorer and 97% at both budgets with the MLP. With either scorer, it is the only method that stays above 90% in all four settings.
-- **The learned selection is what matters.** StreamingLLM+, a sliding window trained with the same data and budget as KVpop, reaches 67% to 91%. The gap to KVpop is 4 to 15 points, and significant in all four settings.
-- **[ForesightKV](https://arxiv.org/abs/2602.03203)**, the closest related method, also trains on future attention, but pools it over blocks of tokens and evicts in chunks. We reimplemented its supervised stage and trained it with the same data and budget. It is the strongest method on Qwen3-4B, but drops to 82% on Qwen3-8B at 88% compression, where both KVpop variants beat it by 7 to 8 points.
-- **The fine-tuning itself does not inflate the scores.** The teacher is the original model. With eviction switched off, the fine-tuned checkpoints stay within 1.6 points of it, and MMLU, GSM8K and IFEval change by at most 2 points.
+- **KVpop keeps the teacher's accuracy on Qwen3-8B at both budgets.** On Qwen3-4B it retains 100% and 94% with the mLSTM scorer and 97% at both budgets with the MLP. With either scorer, KVpop is the only method that stays above 90% across all four settings.
+- **Learned eviction makes a clear difference.** StreamingLLM+, which is a plain sliding window trained with the exact same data and cache budget as KVpop, only reaches 67% to 91%. That leaves a gap of 4 to 15 points to KVpop, which is statistically significant in all four settings.
+- **[ForesightKV](https://arxiv.org/abs/2602.03203)** is the closest related approach. It also trains on future attention, though it pools scores over blocks of tokens and evicts in chunks. We reimplemented its supervised stage and trained it with the same data and budget. While it is the strongest method on Qwen3-4B, it drops to 82% on Qwen3-8B at 88% compression, where both KVpop variants beat it by 7 to 8 points.
+- **Fine-tuning alone doesn't inflate the results.** All scores are measured against the original teacher model. If we turn eviction off, our fine-tuned checkpoints stay within 1.6 points of the teacher on math, and scores on MMLU, GSM8K, and IFEval change by at most 2 points.
 
-What does the policy keep? In the reasoning traces we looked at, it drops plain numbers early, once they have been used, and holds on to the tokens that structure a derivation, such as "Thus", "=" and operation words.
+When we looked at what the learned policy actually keeps in reasoning traces, an interesting pattern showed up. It tends to drop plain numbers fairly quickly once they have been used, while holding on to tokens that structure the derivation, like "Thus", "=", and operation words.
+
+## Decoding speed and memory
+
+Having a fixed cache budget really pays off during decoding. Below we benchmark Qwen3-8B at batch size 8 on a single H100 from 16K to 128K generated tokens.
 
 <div class="slop-figure" data-slop-grade="clean">
 
@@ -239,18 +312,20 @@ What does the policy keep? In the reasoning traces we looked at, it drops plain 
 
 </div>
 
-A fixed budget pays off at decoding time. At batch size 8, KVpop decodes about 450 tokens/s from 16K to 128K generated tokens with 19 GiB of peak memory, 2.6 times as fast as DMS at 128K with half its memory. DMS keeps a fixed fraction of the tokens, so its cache still grows with the answer: at 128K, each sequence needs about 2.8 GiB with DMS against 0.4 GiB with KVpop, so an 80 GB GPU fits roughly 23 sequences with DMS instead of 150 with KVpop.
+KVpop decodes at roughly 450 tokens/s all the way from 16K to 128K generated tokens while keeping peak memory at 19 GiB. At 128K tokens, that is 2.6 times faster than DMS at half the memory. Because DMS keeps a fixed fraction of tokens, its cache still grows as the answer gets longer. By 128K tokens, each sequence needs about 2.8 GiB with DMS compared to 0.4 GiB with KVpop, so an 80 GB GPU can fit around 23 sequences with DMS versus 150 with KVpop.
 
-There are two limitations. First, giving every head the same budget keeps memory and speed predictable, but it makes retrieving arbitrary strings harder at high compression. In single-needle retrieval at 88% compression, KVpop finds most needles but misses many random UUIDs, while DMS, which can keep a few heads at full attention, finds them all.
+## Limitations
 
-Second, we trained and evaluated accuracy at up to 16K tokens. The 128K numbers above measure speed only, and how far the learned policy generalizes in length is still open.
+There are two main limitations to keep in mind. First, giving every head the same budget keeps memory and speed predictable, but it makes exact retrieval of arbitrary strings harder at high compression. In single-needle retrieval at 88% compression, KVpop still finds most needles, though it misses many random UUIDs. DMS finds all of them because it can leave a few heads at full attention.
+
+Second, we trained and evaluated accuracy up to 16K tokens. The 128K numbers above only measure decoding speed and memory, so how well the learned policy generalizes to much longer reasoning traces is still an open question.
+
+We are already working on follow-up improvements to address both of these points, so stay tuned.
 
 ## More
 
-- Paper: [KVpop: Key-Value Cache Compression with Predictive Online Pruning](https://arxiv.org/abs/2607.05061), with all ablations, the statistical tests and the implementation details.
-- Model: [Qwen3-8B-KVpop-4x](https://huggingface.co/sirluk/Qwen3-8B-KVpop-4x) on Hugging Face, Qwen3-8B with a budget of 4,096 entries per head.
-
-This is joint work with Niklas Schmidinger, Anamaria-Roberta Hartl, David Stap, Thomas Schmied, Sebastian Böck, Günter Klambauer and Sepp Hochreiter.
+- Read the full paper, [KVpop: Key-Value Cache Compression with Predictive Online Pruning](https://arxiv.org/abs/2607.05061), for all ablations, statistical tests, and implementation details.
+- Try the model checkpoint [Qwen3-8B-KVpop-4x](https://huggingface.co/sirluk/Qwen3-8B-KVpop-4x) on Hugging Face (Qwen3-8B with a budget of 4,096 entries per head).
 
 ## Acknowledgements
 
