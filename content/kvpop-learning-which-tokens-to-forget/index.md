@@ -12,7 +12,7 @@ draft: false
 ## TL;DR
 
 - Reasoning models often write answers that are thousands of tokens long, which leads to a very large KV cache. In our paper [KVpop](https://arxiv.org/abs/2607.05061), which was accepted to ICLR 2027, we propose a method that keeps the cache at a fixed size. Every attention head keeps a few sink tokens, a window of recent tokens, and a learned selection of older ones.
-- The learned selection is made by a small scorer (in each attention head) that decides which older tokens stay in the cache. These scorers are trained to predict how much attention a particular token will receive in the future. For this, we focus on the "tail" of the attention mass and exclude a short recency window during which the attention received is generally very high. The training targets come directly from the model itself. We simply perform one full attention pass to compute the accumulated attention a token receives in the future. This future attention mass can be computed in a smart way using existing efficient attention kernels.
+- The learned selection is made by a small scorer (in each attention head) that decides which older tokens stay in the cache. These scorers are trained to predict how much attention a particular token will receive in the future. For this, we focus on the "tail" of the attention mass and exclude a short recency window during which the attention received is generally very high. The targets come directly from the model itself, and we can compute them with one extra attention call using existing efficient kernels by swapping queries and keys.
 - For the scorer architecture, we test a simple two-layer MLP as well as a small recurrent memory (an [mLSTM](https://arxiv.org/abs/2405.04517)). The mLSTM waits until a token is about to leave the window before scoring it, so it can also take into account the context that arrived after the token.
 - With a cache budget of 4,096 or 2,048 entries per head (a quarter or an eighth of a 16K-token answer), KVpop keeps the full accuracy of Qwen3-8B on AIME and HMMT and retains 94% to 100% of Qwen3-4B's accuracy. Because the cache size is fixed, both decoding speed and memory usage stay constant up to 128K tokens.
 
@@ -74,9 +74,9 @@ Since every head shares the same fixed budget, we know the memory usage per sequ
 
 ### A stateless scorer
 
-The simplest option for the scorer would be a linear projection that takes a token's hidden state as input and outputs a scalar. We extend this slightly to a two-layer MLP in each attention head, which takes a token's key and value as soon as it enters the cache and outputs its score. This is cheap to run and easy to parallelize across an entire sequence during training. We also detach the inputs to the scorer so gradients from the scorer loss never flow back into the base model's weights.
+The simplest option would be a linear projection of a token's key and value to a single number. We use a slightly bigger two-layer MLP in each head, which reads them as soon as the token enters the cache. This is cheap to run and easy to parallelize across an entire sequence during training. We also detach the inputs to the scorer so gradients from the scorer loss never flow back into the base model's weights.
 
-The main drawback of an MLP is that it has to judge each token on its own right when it is generated. Whether an intermediate step will still matter later often depends on what the model writes next, which a stateless scorer cannot see.
+The main drawback of an MLP is that it has to judge each token on its own, right when it is generated. Whether an intermediate step will still matter later often depends on what the model writes next, which a stateless scorer cannot see.
 
 ### A scorer with memory
 
@@ -318,7 +318,7 @@ KVpop decodes at roughly 450 tokens/s all the way from 16K to 128K generated tok
 
 ## Limitations
 
-There are two main limitations to keep in mind. First, giving every head the same budget keeps memory and speed predictable, but it makes exact retrieval of arbitrary strings harder at high compression. In single-needle retrieval at 88% compression, KVpop still finds most needles, though it misses many random UUIDs. DMS finds all of them because it can leave a few heads at full attention.
+There are two main limitations to keep in mind. First, giving every head the same budget keeps memory and speed predictable, but it makes exact retrieval of arbitrary strings harder at high compression. In single-needle retrieval on 16K contexts at 88% compression, KVpop still finds most needles but misses many random UUIDs. DMS finds all of them, likely because it can leave a few heads at full attention.
 
 Second, we trained and evaluated accuracy up to 16K tokens. The 128K numbers above only measure decoding speed and memory, so how well the learned policy generalizes to much longer reasoning traces is still an open question.
 
